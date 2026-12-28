@@ -916,19 +916,24 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
                             or "Loop paused" in tail_txt or "Loop mode disabled" in tail_txt):
                             # Re-kick with a clean line (ctrl+u clears; send-text
                             # appends, so repeated ticks pile up garbage). A paused
-                            # loop resumes on Enter; a disabled loop needs /loop
-                            # re-armed. If the same action twice in a row doesn't
-                            # move the pane, restart the slot (resumes transcript).
+                            # loop needs /loop twice (one /loop toggles it off);
+                            # a disabled loop needs one /loop. If 3 attempts don't
+                            # restore the pane, restart the slot (resumes transcript).
                             now = time.time()
                             rk = state.setdefault("rekick", {})
+                            pfile = winfo.get("prompt_file")
+                            if not pfile:
+                                continue
                             if now - rk.get(pane_id, 0) >= 120:
                                 if "Loop paused" in tail_txt:
-                                    # alternate Enter (resume) and /loop (re-arm);
-                                    # /loop on a paused loop toggles it off, so
-                                    # try both before escalating to a restart
-                                    action = "enter" if rk.get(pane_id + ":a") != "enter" else "loop"
+                                    # /loop on a paused loop toggles it off, so a
+                                    # single /loop does not resume it: send it
+                                    # twice (off then on) to get back to running
+                                    action = "loop_twice"
+                                elif "Loop mode disabled" in tail_txt:
+                                    action = "loop_once"
                                 else:
-                                    action = "loop"
+                                    action = "loop_once"
                                 if rk.get(pane_id + ":a") == action:
                                     rk[pane_id + ":c"] = rk.get(pane_id + ":c", 0) + 1
                                 else:
@@ -940,19 +945,29 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
                                     launch_worker_in_herdr(slot, tgt, state)
                                     rk[pane_id + ":a"] = ""
                                     rk[pane_id + ":c"] = 0
+                                    changed = True
                                     continue
-                                if action == "enter":
-                                    herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
-                                    time.sleep(0.4)
-                                    herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
-                                else:
+                                def _send_loop():
                                     herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
                                     time.sleep(0.4)
                                     herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
                                     time.sleep(0.4)
                                     herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
+
+                                try:
+                                    if action == "loop_twice":
+                                        _send_loop()
+                                        time.sleep(2.5)
+                                        _send_loop()
+                                    else:
+                                        _send_loop()
+                                except Exception as e:
+                                    print(f"re-kick failed on {pane_id}: {e}", flush=True)
+                                    rk[pane_id + ":c"] = rk.get(pane_id + ":c", 0) + 1
+                                    continue
                                 rk[pane_id] = now
                                 rk[pane_id + ":a"] = action
+                                changed = True
     return changed
 
 
