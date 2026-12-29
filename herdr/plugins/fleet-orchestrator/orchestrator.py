@@ -956,15 +956,15 @@ def cmd_ensure(slots: list[int]) -> None:
                                 herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
                                 time.sleep(0.3)
                                 herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                                herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                                herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                                 time.sleep(0.3)
                                 herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                                herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                                herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                             elif "Loop mode disabled" in tail_txt:
                                 herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
                                 time.sleep(0.3)
                                 herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                                herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                                herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                         # Running/unknown loop state: leave it alone.
                         continue
                     else:
@@ -1089,7 +1089,7 @@ def cmd_pause(slots: list[int]) -> None:
                             op(slot, True, "pane", "send-text", pane_id, "/loop")
                         else:
                             herdr_cmd(slot, "pane", "send-text", pane_id, "/loop")
-                            herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                            herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
             paused_list.append(f"omp{slot}")
         save_state(state)
         print("Paused (workspaces & context preserved):", ", ".join(paused_list))
@@ -1119,7 +1119,7 @@ def cmd_resume(slots: list[int]) -> None:
                     op(slot, True, "pane", "send-text", pane_id, loop_command(pfile))
                 else:
                     herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                    herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                    herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                 resumed.append(f"omp{slot} (resumed {tgt})")
             else:
                 target = tgt if (tgt and (ROOT / tgt / "target.txt").is_file()) else claim_next_target(slot, live, state)
@@ -1306,17 +1306,24 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
                             herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
                             time.sleep(0.3)
                             herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                            herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                            herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                             time.sleep(0.3)
                             herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                            herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                            herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                             changed = True
                     elif "Loop mode disabled" in tail_txt:
                         if pfile:
                             herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
                             time.sleep(0.3)
                             herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
-                            herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                            herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
+                            changed = True
+                    elif "/loop" in tail_txt:
+                        # /loop is already typed at the prompt but the agent is
+                        # idle: submit it. The key must be capital Enter for
+                        # herdr's key parser (lowercase enter is ignored).
+                        if pfile:
+                            herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
                             changed = True
                     # running / no loop marker: leave it; do not restart.
                     continue
@@ -1360,7 +1367,7 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
                             time.sleep(0.4)
                             herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
                             time.sleep(0.4)
-                            herdr_cmd(slot, "pane", "send-keys", pane_id, "enter")
+                            herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
 
                     try:
                         if action == "loop_twice":
