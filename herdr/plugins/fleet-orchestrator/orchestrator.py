@@ -44,6 +44,11 @@ def is_pi_slot(slot: int) -> bool:
     return slot == 6
 
 
+def agent_name(slot: int) -> str:
+    """Herdr agent/workspace name: ompN for omp slots, `pi` for the lenovo pi slot."""
+    return "pi" if is_pi_slot(slot) else f"omp{slot}"
+
+
 
 DEFAULT_MODEL = os.environ.get("HUNT_MODEL", "moonshotai/kimi-k3.1-pro")
 HERDR_BIN = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr") or "/home/thinh/.local/bin/herdr"
@@ -349,7 +354,9 @@ def list_agents(remote: bool | int) -> dict[str, dict] | None:
     if not res or "error" in res or "result" not in res:
         return None
     agents = (res.get("result") or {}).get("agents") or []
-    return {a.get("name"): a for a in agents if a.get("name")}
+    # lenovo/herdr can emit a degraded record without `name` (post readiness
+    # timeout): fall back to the `agent` kind field so the pi slot stays visible.
+    return {a.get("name") or a.get("agent"): a for a in agents if (a.get("name") or a.get("agent"))}
 
 
 def list_workspaces(remote: bool | int) -> dict[str, dict] | None:
@@ -539,7 +546,7 @@ def write_worker_prompt(slot: int, target: str) -> str:
             "Do NOT submit reports externally unless explicitly instructed by the operator in this "
             "pane; keep validated reports staged in `report.md` ready for immediate submission when signaled."
         )
-    prompt_text = f"""You are autonomous assessment worker omp{slot} running inside Herdr.
+    prompt_text = f"""You are autonomous assessment worker {agent_name(slot)} running inside Herdr.
 Assigned workspace directory: {target}.
 This prompt is managed by omp /loop. Continue from existing progress without repeating completed steps.
 
@@ -561,16 +568,16 @@ Workflow requirements:
     if is_pi_slot(slot):
         prompt_text = prompt_text.replace(
             "This prompt is managed by omp /loop. Continue from existing progress without repeating completed steps.",
-            "This prompt is run by the fleet orchestrator with pi. Continue from existing progress without repeating completed steps; if pi exits or is blocked, the orchestrator restarts/resumes it.",
+            "This prompt is managed by the fleet orchestrator. Continue from existing progress without repeating completed steps; when this prompt is re-submitted after an idle or provider failure, resume the hunt where it stopped.",
         ).replace(
             "`/loop` stops and the fleet rotates you to the next target.",
-            "When the target is done or blocked, the orchestrator rotates/restarts pi.",
+            "When the target is done, the orchestrator rotates you to the next target; if pi goes idle or a provider turn fails, the orchestrator re-kickstarts you by re-submitting this prompt.",
         )
-    local_p = PROMPTS_DIR / f"omp{slot}.md"
+    local_p = PROMPTS_DIR / f"{agent_name(slot)}.md"
     local_p.write_text(prompt_text)
     if is_remote(slot):
         info = remote_info(slot)
-        rem_p = f"{info['root']}/.hunt-runner/prompts/omp{slot}.md"
+        rem_p = f"{info['root']}/.hunt-runner/prompts/{agent_name(slot)}.md"
         subprocess.run(
             ["ssh", *SSH_OPTS, info["ssh_host"], f"mkdir -p {info['root']}/.hunt-runner/prompts && cat > {rem_p}"],
             input=prompt_text,
@@ -726,12 +733,57 @@ if best_p:
         return (proc.stdout or "").strip()
 
 
+PI_REKICK_THROTTLE_S = 120
+PI_REKICK_STREAK_WINDOW_S = 900
+
+
+def pi_rekick(slot: int, pane_id: str, pfile: str, state: dict) -> bool:
+    """Re-kickstart the pi worker by re-submitting its directive prompt.
+
+    pi has no /loop: an idle/blocked pi means the directive turn ended or the
+    provider call failed, so the orchestrator re-submits the prompt file the
+    same way the launch did. Throttled per pane (120s) with a 3-strike backoff;
+    the strike streak only counts re-kicks within 15 minutes of each other, so
+    a slot that recovers and works for hours is not orphaned by old strikes.
+    """
+    now = time.time()
+    rk = state.setdefault("rekick", {})
+    if now - rk.get(pane_id, 0) < PI_REKICK_THROTTLE_S:
+        return False
+    if rk.get(pane_id + ":c", 0) >= 3 and now - rk.get(pane_id + ":t", 0) < PI_REKICK_STREAK_WINDOW_S:
+        return False  # backed off for the operator within this strike streak
+    try:
+        herdr_cmd(slot, "pane", "send-keys", pane_id, "ctrl+u")
+        time.sleep(0.4)
+        # Pane-level submission (same path as the omp re-kick): types the
+        # prompt file path into the pi TUI and submits it. Robust even when
+        # herdr's agent record is in the degraded post-timeout shape where
+        # name-addressed `agent prompt` can fail with agent_not_found.
+        herdr_cmd(slot, "pane", "send-text", pane_id, pfile)
+        time.sleep(0.4)
+        herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
+    except Exception as e:
+        print(f"pi re-kick failed on {pane_id}: {e}", flush=True)
+        rk[pane_id + ":c"] = rk.get(pane_id + ":c", 0) + 1
+        rk[pane_id + ":t"] = now
+        return False
+    c = rk.get(pane_id + ":c", 0) + 1 if now - rk.get(pane_id + ":t", 0) <= PI_REKICK_STREAK_WINDOW_S else 1
+    rk[pane_id + ":c"] = c
+    rk[pane_id + ":t"] = now
+    rk[pane_id] = now
+    rk[pane_id + ":a"] = "pi_prompt"
+    if c >= 3:
+        print(f"pi re-kick strike 3 on {pane_id}; backing off for operator", flush=True)
+    return True
+
+
 def find_pi_session(slot: int, target: str) -> str:
     info = remote_info(slot)
-    sdir = f"{info['root']}/.pi/agent/sessions/omp{slot}/{target}"
+    base = f"{info['root']}/.pi/agent/sessions"
+    globs = f"'{base}/pi/{target}'/*.jsonl '{base}/omp{slot}/{target}'/*.jsonl"
     try:
         proc = subprocess.run(
-            ["ssh", *SSH_OPTS, info["ssh_host"], f"ls -t '{sdir}'/*.jsonl 2>/dev/null | head -1"],
+            ["ssh", *SSH_OPTS, info["ssh_host"], f"ls -t {globs} 2>/dev/null | head -1"],
             text=True, capture_output=True, timeout=15,
         )
         return (proc.stdout or "").strip()
@@ -752,7 +804,7 @@ def launch_worker_in_herdr(slot: int, target: str, state: dict) -> dict:
         if remote:
             sync_to_remote(slot, target)
         cwd = f"{info['root']}/{target}"
-        session_dir = f"{info['root']}/.pi/agent/sessions/omp{slot}/{target}"
+        session_dir = f"{info['root']}/.pi/agent/sessions/{agent_name(slot)}/{target}"
         subprocess.run(
             ["ssh", *SSH_OPTS, info["ssh_host"], f"mkdir -p '{session_dir}'"],
             check=True, timeout=20,
@@ -781,12 +833,13 @@ def launch_worker_in_herdr(slot: int, target: str, state: dict) -> dict:
     if old_ws and old_ws in existing_wss:
         to_close.add(old_ws)
     for wid, wobj in existing_wss.items():
-        if str(wobj.get("label") or "").startswith(f"omp{slot}:"):
+        lbl = str(wobj.get("label") or "")
+        if lbl.startswith(f"{agent_name(slot)}:") or (is_pi_slot(slot) and lbl.startswith(f"omp{slot}:")):
             to_close.add(wid)
     for wid in to_close:
         herdr_cmd(slot, "workspace", "close", wid)
 
-    label = f"omp{slot}:{target[:26]}"
+    label = f"{agent_name(slot)}:{target[:26]}"
     env_args = [
         "--env", f"JAVA_HOME=/home/thinh/.local/jdk21",
         "--env", f"SECLISTS_DIR=/home/thinh/SecLists",
@@ -817,7 +870,7 @@ def launch_worker_in_herdr(slot: int, target: str, state: dict) -> dict:
 
         if is_pi_slot(slot):
             pi_args = [
-                "--model", "nvidia/moonshotai/kimi-k3.1-pro",
+                "--model", f"nvidia/{re.sub(r'^[a-z0-9-]+/', '', model)}",
                 "--session-dir", session_dir,
                 "--approve",
                 "--tools", "*",
@@ -829,18 +882,30 @@ def launch_worker_in_herdr(slot: int, target: str, state: dict) -> dict:
             for attempt in range(3):
                 start_res = herdr_cmd(
                     slot,
-                    "agent", "start", f"omp{slot}",
+                    "agent", "start", agent_name(slot),
                     "--kind", "pi",
                     "--pane", pane_id,
-                    "--timeout", "45000",
+                    "--timeout", "90000",
                     "--", *pi_args, prompt_file,
-                    timeout=60,
+                    timeout=120,
                 )
-                if start_res and "error" not in start_res:
+                err = (start_res or {}).get("error")
+                if start_res and not err:
                     break
-                time.sleep(3 * (attempt + 1))
+                # herdr's pi readiness probe can time out while pi is actually
+                # booting; verify via the agent list before retrying (a blind
+                # retry would type the pi command into the running TUI).
+                time.sleep(5)
+                ag_now = (list_agents(slot) or {}).get(agent_name(slot))
+                if ag_now and ag_now.get("pane_id") == pane_id:
+                    start_res = {"result": {"adopted_after_timeout": True}}
+                    break
+                if err and err.get("code") not in ("timeout",):
+                    time.sleep(3 * (attempt + 1))
             if not start_res or "error" in start_res:
-                raise RuntimeError(f"Failed to start pi in {pane_id}: {start_res}")
+                ag_now = (list_agents(slot) or {}).get(agent_name(slot))
+                if not (ag_now and ag_now.get("pane_id") == pane_id):
+                    raise RuntimeError(f"Failed to start pi in {pane_id}: {start_res}")
         else:
             if remote:
                 config_path = f"/home/thinh/.omp/agent/profiles/{prov}.yml"
@@ -934,8 +999,8 @@ def cmd_ensure(slots: list[int]) -> None:
                 host_unreachable.append(slot)
                 continue
             state.setdefault("paused", {})[str(slot)] = False
-            if f"omp{slot}" in ag_map:
-                ag = ag_map[f"omp{slot}"]
+            if agent_name(slot) in ag_map:
+                ag = ag_map[agent_name(slot)]
                 winfo = (state.get("workers") or {}).get(str(slot)) or {}
                 pfile = winfo.get("prompt_file")
                 tgt = winfo.get("target")
@@ -945,8 +1010,11 @@ def cmd_ensure(slots: list[int]) -> None:
                 elif ag.get("agent_status") in ("idle", "done"):
                     if tgt and pfile:
                         if is_pi_slot(slot):
-                            # pi is TUI-driven and its slot is on lenovo; do not
-                            # auto-restart it from the omp watchdog path.
+                            # pi has no /loop: an idle pi means the directive
+                            # turn ended, so re-kickstart it (throttled).
+                            pane_id = ag.get("pane_id") or winfo.get("pane_id")
+                            if pane_id:
+                                pi_rekick(slot, pane_id, pfile, state)
                             continue
                         pane_id = ag.get("pane_id") or winfo.get("pane_id")
                         if pane_id:
@@ -986,7 +1054,7 @@ def cmd_ensure(slots: list[int]) -> None:
             live.add(slot)
             info = launch_worker_in_herdr(slot, target, state)
             save_state(state)
-            launched.append(f"omp{slot} -> {target} ({info['workspace_id']})")
+            launched.append(f"{agent_name(slot)} -> {target} ({info['workspace_id']})")
 
         for slot in range(3, 7):
             rem_ws = list_workspaces(slot) or {}
@@ -999,9 +1067,9 @@ def cmd_ensure(slots: list[int]) -> None:
         if launched:
             print("Launched:", ", ".join(launched))
         elif host_unreachable:
-            print("Skipped (host unreachable):", " ".join(f"omp{s}" for s in host_unreachable))
+            print("Skipped (host unreachable):", " ".join(agent_name(s) for s in host_unreachable))
         elif missing_agent:
-            print("Skipped (agent missing; reconcile cooldown):", " ".join(f"omp{s}" for s in missing_agent))
+            print("Skipped (agent missing; reconcile cooldown):", " ".join(agent_name(s) for s in missing_agent))
         else:
             print("All requested workers already running.")
 
@@ -1021,17 +1089,17 @@ def cmd_stop(slots: list[int], close_workspace: bool = True) -> None:
             if is_remote(slot) and tgt and (ROOT / tgt).is_dir():
                 sync_from_remote(slot, tgt)
             ag_map = remote_ag if is_remote(slot) else local_ag
-            ag = ag_map.get(f"omp{slot}")
+            ag = ag_map.get(agent_name(slot))
             ws_id = (ag or {}).get("workspace_id") or winfo.get("workspace_id")
             if is_hc_slot(slot, state) and close_workspace:
-                op(slot, True, "workspace", "close", f"omp{slot}")
-                stopped.append(f"omp{slot}")
+                op(slot, True, "workspace", "close", agent_name(slot))
+                stopped.append(agent_name(slot))
             elif close_workspace and ws_id:
                 herdr_cmd(slot, "workspace", "close", ws_id)
-                stopped.append(f"omp{slot}")
+                stopped.append(agent_name(slot))
             elif ag:
-                op(slot, is_hc_slot(slot, state), "agent", "send-keys", f"omp{slot}", "esc")
-                stopped.append(f"omp{slot}(paused)")
+                op(slot, is_hc_slot(slot, state), "agent", "send-keys", agent_name(slot), "esc")
+                stopped.append(f"{agent_name(slot)}(paused)")
             release_claim(slot)
             state.setdefault("workers", {}).pop(str(slot), None)
         save_state(state)
@@ -1073,12 +1141,12 @@ def cmd_pause(slots: list[int]) -> None:
         for slot in sorted(slots):
             state.setdefault("paused", {})[str(slot)] = True
             ag_map = remote_ag if is_remote(slot) else local_ag
-            ag = ag_map.get(f"omp{slot}")
+            ag = ag_map.get(agent_name(slot))
             winfo = (state.get("workers") or {}).get(str(slot)) or {}
             pane_id = (ag or {}).get("pane_id") or winfo.get("pane_id")
             if ag:
                 # 1. Interrupt any active LLM turn / tool execution
-                herdr_cmd(slot, "agent", "send-keys", f"omp{slot}", "esc")
+                herdr_cmd(slot, "agent", "send-keys", agent_name(slot), "esc")
                 time.sleep(0.4)
                 # 2. If /loop is armed, toggle `/loop` off so it stays idle at prompt until resumed!
                 if pane_id:
@@ -1090,7 +1158,7 @@ def cmd_pause(slots: list[int]) -> None:
                         else:
                             herdr_cmd(slot, "pane", "send-text", pane_id, "/loop")
                             herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
-            paused_list.append(f"omp{slot}")
+            paused_list.append(agent_name(slot))
         save_state(state)
         print("Paused (workspaces & context preserved):", ", ".join(paused_list))
 
@@ -1108,7 +1176,7 @@ def cmd_resume(slots: list[int]) -> None:
         for slot in sorted(slots):
             state.setdefault("paused", {})[str(slot)] = False
             ag_map = remote_ag if is_remote(slot) else local_ag
-            ag = ag_map.get(f"omp{slot}")
+            ag = ag_map.get(agent_name(slot))
             winfo = (state.get("workers") or {}).get(str(slot)) or {}
             pane_id = (ag or {}).get("pane_id") or winfo.get("pane_id")
             tgt = winfo.get("target")
@@ -1120,13 +1188,13 @@ def cmd_resume(slots: list[int]) -> None:
                 else:
                     herdr_cmd(slot, "pane", "send-text", pane_id, loop_command(pfile))
                     herdr_cmd(slot, "pane", "send-keys", pane_id, "Enter")
-                resumed.append(f"omp{slot} (resumed {tgt})")
+                resumed.append(f"{agent_name(slot)} (resumed {tgt})")
             else:
                 target = tgt if (tgt and (ROOT / tgt / "target.txt").is_file()) else claim_next_target(slot, live, state)
                 if target:
                     live.add(slot)
                     launch_worker_in_herdr(slot, target, state)
-                    resumed.append(f"omp{slot} (launched {target})")
+                    resumed.append(f"{agent_name(slot)} (launched {target})")
         save_state(state)
         print("Resumed:", ", ".join(resumed) if resumed else "(none)")
 
@@ -1165,7 +1233,7 @@ def cmd_submit_focused() -> None:
         return
     state.setdefault("paused", {})[str(slot)] = True
     save_state(state)
-    herdr_cmd(slot, "agent", "send-keys", f"omp{slot}", "esc")
+    herdr_cmd(slot, "agent", "send-keys", agent_name(slot), "esc")
     time.sleep(0.6)
     winfo = (state.get("workers") or {}).get(str(slot)) or {}
     tgt = winfo.get("target", "current target")
@@ -1175,8 +1243,8 @@ def cmd_submit_focused() -> None:
         f"Operator authorization granted: Stop background loop and submit the validated report in "
         f"report.md for {tgt} now using your computer / browser tools. Stop and notify if MFA or CAPTCHA appears."
     )
-    op(slot, is_hc_slot(slot, state), "agent", "prompt", f"omp{slot}", msg)
-    print(f"Signaled omp{slot} to submit report.md.")
+    op(slot, is_hc_slot(slot, state), "agent", "prompt", agent_name(slot), msg)
+    print(f"Signaled {agent_name(slot)} to submit report.md.")
 
 
 def cmd_rotate_focused() -> None:
@@ -1209,7 +1277,7 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
         live_ws_ids = {a.get("workspace_id") for a in ag_dict.values() if a.get("workspace_id")}
         for wid, wobj in wss.items():
             lbl = str(wobj.get("label") or "")
-            if re.match(r"^omp[0-5]:", lbl) and wid not in live_ws_ids and wobj.get("agent_status") == "unknown":
+            if re.match(r"^(omp[0-5]|pi):", lbl) and wid not in live_ws_ids and wobj.get("agent_status") == "unknown":
                 herdr_cmd(remote_flag, "workspace", "close", wid)
 
     for slot in range(7):
@@ -1221,7 +1289,7 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
         if ag_map is None:
             continue
         winfo = (state.get("workers") or {}).get(str(slot))
-        ag = ag_map.get(f"omp{slot}")
+        ag = ag_map.get(agent_name(slot))
         tgt = (winfo or {}).get("target")
         started_at = float((winfo or {}).get("started_at") or time.time())
         reserved_by_others = {
@@ -1300,6 +1368,11 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
                 pr = op(slot, is_hc_slot(slot, state), "pane", "read", pane_id)
                 tail_txt = "\n".join(str(pr.get("_text", "")).splitlines()[-40:])
                 pfile = winfo.get("prompt_file") if winfo else None
+                if is_pi_slot(slot):
+                    # pi has no /loop markers: idle/done always means re-kick.
+                    if pfile:
+                        pi_rekick(slot, pane_id, pfile, state)
+                    continue
                 if ag.get("agent_status") in ("idle", "done"):
                     if "Loop paused" in tail_txt:
                         if pfile:
@@ -1332,9 +1405,13 @@ def reconcile_running_workers(state: dict, local_ag: dict | None, remote_ag: dic
                 if not pfile:
                     continue
                 markers = ("Retry failed after", "429", " 524 ", "524 ",
-                           "retry-after", "cf-error", "Loop paused", "Loop mode disabled")
+                           "retry-after", "cf-error", "Loop paused", "Loop mode disabled",
+                           "Request timed out")
                 if not any(m in tail_txt for m in markers):
                     # Blocked on something else (approval, prompt, tool): leave it.
+                    continue
+                if is_pi_slot(slot):
+                    pi_rekick(slot, pane_id, pfile, state)
                     continue
                 now = time.time()
                 rk = state.setdefault("rekick", {})
@@ -1466,7 +1543,7 @@ def cmd_dashboard() -> None:
     for slot in range(7):
         host = ("delldeb" if slot < 6 else "lenovo") if is_remote(slot) else "local"
         ag_map = remote_ag if is_remote(slot) else local_ag
-        ag = ag_map.get(f"omp{slot}")
+        ag = ag_map.get(agent_name(slot))
         winfo = (state.get("workers") or {}).get(str(slot)) or {}
         st = (ag or {}).get("agent_status") or "stopped"
         if (ag or {}).get("backend") == "hc":
