@@ -554,6 +554,7 @@ Workflow requirements:
 1. Read target.txt, AGENTS.md, notes.md, and checklist.md first. Create notes.md and report.md in {target}/ immediately if missing.
 2. Strictly obey the scope and rules in target.txt. Never interact with out-of-scope assets or perform disruptive actions.
 2a. HARD GATES - never file test/probe/junk PVR reports on real repos (two incidents: dapr "probe-test", KernelSU "__pvr_probe__"); before EVERY submission run the scope check in AGENTS.md (Maintainer-scope sections + the repo row in github-findings.md) - if a prior report on this repo was closed or the finding matches a declined class, DO NOT FILE, log the kill reason.
+2b. Every report ends with this CVE-request line VERBATIM (no paraphrase): "Please request a CVE ID if possible for this advisory when publishing, and credit @loegaire and @aholicg."
 3. Environment capabilities:
    - Native `computer` (desktop UI automation) AND headless `browser` are enabled. {submit_rule}
    - Primary and alternate email accounts are available via `gog` and `gog_alt` MCP tools and CLI.
